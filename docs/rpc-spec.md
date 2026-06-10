@@ -135,6 +135,48 @@ of this HTTP header is expected to be [`Basic <b64 credentials>`](https://develo
 where <b64 credentials> is equal to a base64 encoded string of the
 username and password (respectively), separated by a colon.
 
+### 2.3 File download endpoint
+In addition to the JSON-RPC endpoint at `/transmission/rpc`, the server
+exposes a static HTTP endpoint for downloading the contents of a file
+inside a torrent:
+
+```
+GET /transmission/files/<torrent_id>/<file_index>[/<suggested_name>]
+```
+
+`<torrent_id>` is the integer session id of the torrent (the same id used
+by `torrent_get`); `<file_index>` is the zero-based index of the file
+within that torrent's `files` array. The optional trailing path segment
+is ignored by the server and exists only so that browsers and clients
+can suggest a sensible filename when the response is saved to disk.
+
+Only the `GET` method is supported. The endpoint shares the RPC server's
+brute-force throttle, IP whitelist, hostname whitelist and HTTP Basic
+authentication; it does **not** require the `X-Transmission-Session-Id`
+header, since `GET` is not a state-changing operation.
+
+| Response | Meaning |
+|:---|:---|
+| `200 OK` | Whole file is being returned. |
+| `206 Partial Content` | A `Range` request was honored. |
+| `401 Unauthorized` | Authentication missing or wrong. |
+| `403 Forbidden` | The requested file has not finished downloading. |
+| `404 Not Found` | Unknown torrent id, file index out of range, or the file is missing on disk. |
+| `405 Method Not Allowed` | A method other than `GET` was used. |
+| `416 Range Not Satisfiable` | A malformed or out-of-bounds `Range` header was sent. |
+
+Response headers always include `Accept-Ranges: bytes`, a
+`Content-Type` derived from the file's in-torrent path (not the
+on-disk filename), and a `Content-Disposition: attachment` header with
+both a percent-encoded `filename*=UTF-8''…` form and an ASCII
+`filename=` fallback per [RFC 5987](https://datatracker.ietf.org/doc/html/rfc5987).
+
+The server supports a single byte range per request. Both the explicit
+form `Range: bytes=START-END` (with `END` optional) and the suffix form
+`Range: bytes=-N` (last `N` bytes) are accepted; an `END` past the end
+of the file is clamped silently rather than rejected. Multi-range
+requests (e.g. `bytes=0-99,200-299`) are rejected with `416`.
+
 ## 3 Torrent requests
 ### 3.1 Torrent action requests
 | Method name          | libtransmission function | Description

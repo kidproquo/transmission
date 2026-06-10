@@ -116,6 +116,7 @@ target_sources(${TR_NAME}
         resume.h
         rpc-server.cc
         rpc-server.h
+        rpc-server-internal.h
         rpcimpl.cc
         rpcimpl.h
         serializer.cc

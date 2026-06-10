@@ -45,6 +45,7 @@
 #include "libtransmission/platform.h" /* tr_getWebClientDir() */
 #include "libtransmission/quark.h"
 #include "libtransmission/rpc-server.h"
+#include "libtransmission/rpc-server-internal.h"
 #include "libtransmission/rpcimpl.h"
 #include "libtransmission/session.h"
 #include "libtransmission/string-utils.h"
@@ -412,6 +413,11 @@ void handle_rpc(struct evhttp_request* req, tr_rpc_server* server)
     send_simple_response(req, HTTP_BADMETHOD);
 }
 
+} // namespace
+
+namespace tr::rpc_server
+{
+
 // Parses a single-range "bytes=start-end" header. Returns false on malformed
 // or unsupported (multi-range) headers; out-params are set only on success.
 // `file_size` is the file's total length in bytes.
@@ -508,6 +514,11 @@ void handle_rpc(struct evhttp_request* req, tr_rpc_server* server)
     return fmt::format(R"(attachment; filename="{}"; filename*=UTF-8''{})", fallback, encoded);
 }
 
+} // namespace tr::rpc_server
+
+namespace
+{
+
 void handle_files(struct evhttp_request* req, tr_rpc_server* server)
 {
     auto* const output_headers = evhttp_request_get_output_headers(req);
@@ -588,7 +599,7 @@ void handle_files(struct evhttp_request* req, tr_rpc_server* server)
     auto const* const input_headers = evhttp_request_get_input_headers(req);
     if (char const* const range_hdr = evhttp_find_header(input_headers, "Range"); range_hdr != nullptr)
     {
-        if (!parse_byte_range(range_hdr, file_size, range_start, range_end_inclusive))
+        if (!tr::rpc_server::parse_byte_range(range_hdr, file_size, range_start, range_end_inclusive))
         {
             evhttp_add_header(output_headers, "Content-Range", fmt::format("bytes */{}", file_size).c_str());
             send_simple_response(req, 416, "Requested range not satisfiable");
@@ -627,7 +638,7 @@ void handle_files(struct evhttp_request* req, tr_rpc_server* server)
 
     evhttp_add_header(output_headers, "Accept-Ranges", "bytes");
     evhttp_add_header(output_headers, "Content-Type", mimetype_guess(found->subpath()));
-    evhttp_add_header(output_headers, "Content-Disposition", content_disposition_for(found->subpath()).c_str());
+    evhttp_add_header(output_headers, "Content-Disposition", tr::rpc_server::content_disposition_for(found->subpath()).c_str());
     auto const now = tr_time();
     add_time_header(output_headers, "Date", now);
 

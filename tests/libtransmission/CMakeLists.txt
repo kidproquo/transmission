@@ -41,6 +41,7 @@ target_sources(libtransmission-test
         quark-test.cc
         remove-test.cc
         rename-test.cc
+        rpc-server-test.cc
         rpc-test.cc
         serializer-tests.cc
         session-alt-speeds-test.cc
