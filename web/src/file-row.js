@@ -26,6 +26,29 @@ export class FileRow extends EventTarget {
     e.classList.toggle('complete', this.isDone());
     setEnabled(e.checkbox, this.isEditable());
     e.checkbox.checked = this.fields.isWanted;
+    this.refreshDownloadLinkHTML();
+  }
+
+  refreshDownloadLinkHTML() {
+    const link = this.elements.download;
+    if (!link) {
+      return;
+    }
+    // Only single-file rows can offer a direct download. Folder rows
+    // aggregate multiple file indices and would need a zip.
+    const single = this.fields.indices.length === 1;
+    const visible = single && this.isDone();
+    link.style.display = visible ? '' : 'none';
+    if (!visible) {
+      return;
+    }
+    const files = this.fields.torrent.getFiles();
+    const file = files[this.fields.indices[0]];
+    const id = this.fields.torrent.getId();
+    // Last path segment is suggested filename; server only parses id+index.
+    const tail = encodeURIComponent(file.name.split('/').pop());
+    link.href = `../files/${id}/${this.fields.indices[0]}/${tail}`;
+    link.download = file.name.split('/').pop();
   }
 
   refreshProgressHTML() {
@@ -37,6 +60,7 @@ export class FileRow extends EventTarget {
       1,
     )}%)`;
     setTextContent(this.elements.progress, c);
+    this.refreshDownloadLinkHTML();
   }
 
   refresh() {
@@ -148,6 +172,18 @@ export class FileRow extends EventTarget {
     root.append(e);
     root.name_container = e;
 
+    e = document.createElement('a');
+    e.className = 'inspector-torrent-file-list-entry-download';
+    e.title = 'Download file';
+    e.setAttribute('aria-label', 'Download file');
+    e.rel = 'noopener';
+    // The link click bubbles up to the row pointer handler that would
+    // open the rename context menu; stop it so the browser handles
+    // the download instead.
+    e.addEventListener('click', (event_) => event_.stopPropagation());
+    root.append(e);
+    this.elements.download = e;
+
     e = document.createElement('div');
     e.className = 'inspector-torrent-file-list-entry-progress';
     root.append(e);
@@ -215,6 +251,7 @@ export class FileRow extends EventTarget {
       torrent,
     };
     this.elements = {
+      download: null,
       priority_high_button: null,
       priority_low_button: null,
       priority_normal_button: null,

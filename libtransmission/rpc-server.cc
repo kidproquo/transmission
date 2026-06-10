@@ -17,8 +17,11 @@
 #include <vector>
 
 #ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
 #include <ws2tcpip.h>
 #else
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -46,8 +49,11 @@
 #include "libtransmission/session.h"
 #include "libtransmission/string-utils.h"
 #include "libtransmission/timer.h"
+#include "libtransmission/torrent.h"
+#include "libtransmission/torrents.h"
 #include "libtransmission/tr-strbuf.h"
 #include "libtransmission/types.h"
+#include "libtransmission/utils.h"
 #include "libtransmission/variant.h"
 #include "libtransmission/web-utils.h"
 
@@ -406,6 +412,240 @@ void handle_rpc(struct evhttp_request* req, tr_rpc_server* server)
     send_simple_response(req, HTTP_BADMETHOD);
 }
 
+// Parses a single-range "bytes=start-end" header. Returns false on malformed
+// or unsupported (multi-range) headers; out-params are set only on success.
+// `file_size` is the file's total length in bytes.
+[[nodiscard]] bool parse_byte_range(
+    std::string_view range_header,
+    uint64_t file_size,
+    uint64_t& out_start,
+    uint64_t& out_end_inclusive)
+{
+    auto constexpr Prefix = "bytes="sv;
+    if (!tr_strv_starts_with(range_header, Prefix))
+    {
+        return false;
+    }
+    auto spec = range_header.substr(std::size(Prefix));
+
+    // Reject multi-range — we'd have to emit multipart/byteranges.
+    if (spec.find(',') != std::string_view::npos)
+    {
+        return false;
+    }
+
+    auto const dash = spec.find('-');
+    if (dash == std::string_view::npos)
+    {
+        return false;
+    }
+
+    auto const start_str = spec.substr(0, dash);
+    auto const end_str = spec.substr(dash + 1);
+
+    if (std::empty(start_str))
+    {
+        // Suffix form "bytes=-N" — last N bytes.
+        auto const suffix_len = tr_num_parse<uint64_t>(end_str);
+        if (!suffix_len || *suffix_len == 0U || file_size == 0U)
+        {
+            return false;
+        }
+        auto const n = std::min(*suffix_len, file_size);
+        out_start = file_size - n;
+        out_end_inclusive = file_size - 1U;
+        return true;
+    }
+
+    auto const start = tr_num_parse<uint64_t>(start_str);
+    if (!start || *start >= file_size)
+    {
+        return false;
+    }
+    out_start = *start;
+
+    if (std::empty(end_str))
+    {
+        out_end_inclusive = file_size - 1U;
+    }
+    else
+    {
+        auto const end = tr_num_parse<uint64_t>(end_str);
+        if (!end || *end < out_start)
+        {
+            return false;
+        }
+        out_end_inclusive = std::min(*end, file_size - 1U);
+    }
+
+    return true;
+}
+
+// Build a Content-Disposition: attachment header with an RFC 5987 filename*
+// for non-ASCII names, plus a safe ASCII fallback.
+[[nodiscard]] std::string content_disposition_for(std::string_view subpath)
+{
+    // Use just the basename (last path component) for the suggested filename.
+    auto const slash = subpath.find_last_of('/');
+    auto const basename = slash == std::string_view::npos ? subpath : subpath.substr(slash + 1U);
+
+    // ASCII fallback: replace non-printable/non-ASCII and quotes with '_'.
+    auto fallback = std::string{};
+    fallback.reserve(std::size(basename));
+    for (unsigned char const ch : basename)
+    {
+        fallback += (ch >= 0x20U && ch < 0x7FU && ch != '"' && ch != '\\') ? static_cast<char>(ch) : '_';
+    }
+    if (std::empty(fallback))
+    {
+        fallback = "download";
+    }
+
+    // RFC 5987 percent-encoded UTF-8 filename.
+    auto encoded = std::string{};
+    tr_urlPercentEncode(std::back_inserter(encoded), basename);
+
+    return fmt::format(R"(attachment; filename="{}"; filename*=UTF-8''{})", fallback, encoded);
+}
+
+void handle_files(struct evhttp_request* req, tr_rpc_server* server)
+{
+    auto* const output_headers = evhttp_request_get_output_headers(req);
+
+    auto const cmd = evhttp_request_get_command(req);
+    if (cmd != EVHTTP_REQ_GET && cmd != EVHTTP_REQ_HEAD)
+    {
+        evhttp_add_header(output_headers, "Allow", "GET, HEAD");
+        send_simple_response(req, HTTP_BADMETHOD);
+        return;
+    }
+
+    // Strip base_path + "files/" prefix, drop query/fragment.
+    auto path = std::string_view{ evhttp_request_get_uri(req) };
+    {
+        auto const& base_path = server->url();
+        path = path.substr(std::size(base_path) + std::size(TrHttpServerFilesRelativePath));
+    }
+    path = path.substr(0, path.find_first_of("?#"sv));
+
+    if (tr_strv_contains(path, ".."sv))
+    {
+        send_simple_response(req, HTTP_NOTFOUND);
+        return;
+    }
+
+    // Parse "<torrent-id>/<file-index>[/<ignored-name>]".
+    auto rest = path;
+    auto const id_str = tr_strv_sep(&rest, '/');
+    auto idx_str = rest;
+    if (auto const next_slash = idx_str.find('/'); next_slash != std::string_view::npos)
+    {
+        idx_str = idx_str.substr(0, next_slash);
+    }
+
+    auto const torrent_id = tr_num_parse<int>(id_str);
+    auto const file_index = tr_num_parse<tr_file_index_t>(idx_str);
+    if (!torrent_id || !file_index)
+    {
+        send_simple_response(req, HTTP_BADREQUEST);
+        return;
+    }
+
+    auto const* const tor = server->session->torrents().get(*torrent_id);
+    if (tor == nullptr)
+    {
+        send_simple_response(req, HTTP_NOTFOUND, "Unknown torrent id");
+        return;
+    }
+
+    if (*file_index >= tor->file_count())
+    {
+        send_simple_response(req, HTTP_NOTFOUND, "Unknown file index");
+        return;
+    }
+
+    auto const file_view = tr_torrentFile(tor, *file_index);
+    if (file_view.have < file_view.length)
+    {
+        send_simple_response(req, 403, "File is not complete");
+        return;
+    }
+
+    auto const found = tor->find_file(*file_index);
+    if (!found)
+    {
+        send_simple_response(req, HTTP_NOTFOUND, "File not found on disk");
+        return;
+    }
+
+    auto const& filename = found->filename();
+    auto const file_size = static_cast<uint64_t>(file_view.length);
+
+    // Parse Range header, if present.
+    auto range_start = uint64_t{ 0U };
+    auto range_end_inclusive = file_size > 0U ? file_size - 1U : 0U;
+    auto is_range = false;
+    auto const* const input_headers = evhttp_request_get_input_headers(req);
+    if (char const* const range_hdr = evhttp_find_header(input_headers, "Range"); range_hdr != nullptr)
+    {
+        if (!parse_byte_range(range_hdr, file_size, range_start, range_end_inclusive))
+        {
+            evhttp_add_header(output_headers, "Content-Range", fmt::format("bytes */{}", file_size).c_str());
+            send_simple_response(req, 416, "Requested range not satisfiable");
+            return;
+        }
+        is_range = true;
+    }
+
+    auto const send_len = file_size == 0U ? uint64_t{ 0U } : (range_end_inclusive - range_start + 1U);
+
+    // Open the file. evbuffer_add_file takes ownership of the fd.
+#ifdef _WIN32
+    int const fd = ::_open(filename.c_str(), _O_RDONLY | _O_BINARY);
+#else
+    int const fd = ::open(filename.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
+    if (fd < 0)
+    {
+        send_simple_response(req, HTTP_NOTFOUND, "Could not open file");
+        return;
+    }
+
+    auto* const body = evbuffer_new();
+    if (send_len > 0U && evbuffer_add_file(body, fd, static_cast<ev_off_t>(range_start), static_cast<ev_off_t>(send_len)) != 0)
+    {
+        ::close(fd);
+        evbuffer_free(body);
+        send_simple_response(req, HTTP_INTERNAL, "Could not stage file for transfer");
+        return;
+    }
+    // On success, libevent owns fd and will close it; on send_len == 0, nothing to add.
+    if (send_len == 0U)
+    {
+        ::close(fd);
+    }
+
+    evhttp_add_header(output_headers, "Accept-Ranges", "bytes");
+    evhttp_add_header(output_headers, "Content-Type", mimetype_guess(found->subpath()));
+    evhttp_add_header(output_headers, "Content-Disposition", content_disposition_for(found->subpath()).c_str());
+    auto const now = tr_time();
+    add_time_header(output_headers, "Date", now);
+
+    if (is_range)
+    {
+        evhttp_add_header(
+            output_headers,
+            "Content-Range",
+            fmt::format("bytes {}-{}/{}", range_start, range_end_inclusive, file_size).c_str());
+        evhttp_send_reply(req, 206, "Partial Content", body);
+    }
+    else
+    {
+        evhttp_send_reply(req, HTTP_OK, "OK", body);
+    }
+    evbuffer_free(body);
+}
+
 bool is_address_allowed(tr_rpc_server const* server, char const* address)
 {
     if (!server->is_whitelist_enabled())
@@ -596,6 +836,7 @@ void handle_request(struct evhttp_request* req, void* arg)
     // eg '/transmission/web/' and '/transmission/rpc'
     auto const& base_path = server->url();
     auto const web_base_path = tr_urlbuf{ base_path, TrHttpServerWebRelativePath };
+    auto const files_base_path = tr_urlbuf{ base_path, TrHttpServerFilesRelativePath };
     auto const rpc_base_path = tr_urlbuf{ base_path, TrHttpServerRpcRelativePath };
     auto const deprecated_web_path = tr_urlbuf{ base_path, "web" /*no trailing slash*/ };
 
@@ -626,6 +867,10 @@ void handle_request(struct evhttp_request* req, void* arg)
         tr_logAddWarn(
             fmt::format(fmt::runtime(_("Rejected request from {host} (Host not whitelisted)")), fmt::arg("host", remote_host)));
         send_simple_response(req, 421, Body);
+    }
+    else if (tr_strv_starts_with(uri, files_base_path))
+    {
+        handle_files(req, server);
     }
     else if (
         !uri.starts_with(rpc_base_path.sv()) ||
