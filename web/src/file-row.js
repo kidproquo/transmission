@@ -34,21 +34,87 @@ export class FileRow extends EventTarget {
     if (!link) {
       return;
     }
-    // Only single-file rows can offer a direct download. Folder rows
-    // aggregate multiple file indices and would need a zip.
-    const single = this.fields.indices.length === 1;
-    const visible = single && this.isDone();
+    // isDone() sums across all indices in the row, so a folder row is
+    // "done" only when every file under it is complete.
+    const visible = this.isDone();
     link.style.display = visible ? '' : 'none';
     if (!visible) {
       return;
     }
+    const { indices } = this.fields;
     const files = this.fields.torrent.getFiles();
-    const file = files[this.fields.indices[0]];
     const id = this.fields.torrent.getId();
-    // Last path segment is suggested filename; server only parses id+index.
-    const tail = encodeURIComponent(file.name.split('/').pop());
-    link.href = `../files/${id}/${this.fields.indices[0]}/${tail}`;
-    link.download = file.name.split('/').pop();
+    if (indices.length === 1) {
+      const basename = files[indices[0]].name.split('/').pop();
+      link.href = `../files/${id}/${indices[0]}/${encodeURIComponent(basename)}`;
+      link.download = basename;
+      link.removeAttribute('role');
+      link.title = `Download ${basename}`;
+      link.setAttribute('aria-label', `Download ${basename}`);
+    } else {
+      // Folder row: no href; the click handler downloads each file via
+      // a transient anchor. Mark as button for assistive tech.
+      link.removeAttribute('href');
+      link.removeAttribute('download');
+      link.setAttribute('role', 'button');
+      link.title = `Download ${indices.length} files`;
+      link.setAttribute('aria-label', `Download ${indices.length} files`);
+    }
+  }
+
+  // Common path prefix (up to the last '/') across all files in this row.
+  // Used to derive a stable, collision-free download filename for folder rows.
+  folderPath() {
+    const files = this.fields.torrent.getFiles();
+    const names = this.fields.indices.map((i) => files[i].name);
+    if (names.length === 0) {
+      return '';
+    }
+    const [first] = names;
+    let end = first.length;
+    for (let i = 1; i < names.length; ++i) {
+      end = Math.min(end, names[i].length);
+      for (let j = 0; j < end; ++j) {
+        if (names[i][j] !== first[j]) {
+          end = j;
+          break;
+        }
+      }
+    }
+    const prefix = first.slice(0, end);
+    const slash = prefix.lastIndexOf('/');
+    return slash === -1 ? '' : prefix.slice(0, slash);
+  }
+
+  async downloadFolderFiles() {
+    const { indices } = this.fields;
+    const files = this.fields.torrent.getFiles();
+    const id = this.fields.torrent.getId();
+    const folder = this.folderPath();
+    for (const idx of indices) {
+      const { name } = files[idx];
+      const rel =
+        folder && name.startsWith(`${folder}/`)
+          ? name.slice(folder.length + 1)
+          : name.split('/').pop();
+      // Flatten subdirs into the filename — browsers ignore '/' in
+      // `download` and there's no portable way to write into subfolders.
+      const downloadName = rel.replaceAll('/', '_');
+      const basename = name.split('/').pop();
+      const a = document.createElement('a');
+      a.href = `../files/${id}/${idx}/${encodeURIComponent(basename)}`;
+      a.download = downloadName;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.append(a);
+      a.click();
+      a.remove();
+      // Brief gap so browsers process each download (and only show the
+      // "allow multiple downloads" prompt once).
+      await new Promise((r) => {
+        setTimeout(r, 150);
+      });
+    }
   }
 
   refreshProgressHTML() {
@@ -179,8 +245,15 @@ export class FileRow extends EventTarget {
     e.rel = 'noopener';
     // The link click bubbles up to the row pointer handler that would
     // open the rename context menu; stop it so the browser handles
-    // the download instead.
-    e.addEventListener('click', (event_) => event_.stopPropagation());
+    // the download instead. For folder rows there is no href, so we
+    // also iterate the row's file indices and trigger each download.
+    e.addEventListener('click', (event_) => {
+      event_.stopPropagation();
+      if (this.fields.indices.length > 1) {
+        event_.preventDefault();
+        this.downloadFolderFiles();
+      }
+    });
     root.append(e);
     this.elements.download = e;
 

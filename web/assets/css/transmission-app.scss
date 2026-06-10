@@ -1105,6 +1105,7 @@ a {
       display: inline-block;
       width: 20px;
       height: 20px;
+      cursor: pointer;
       text-decoration: none;
       background-color: var(--color-fg-primary);
       mask: $download-icon center / 14px no-repeat;
