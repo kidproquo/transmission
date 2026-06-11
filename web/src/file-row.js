@@ -62,59 +62,19 @@ export class FileRow extends EventTarget {
     }
   }
 
-  // Common path prefix (up to the last '/') across all files in this row.
-  // Used to derive a stable, collision-free download filename for folder rows.
-  folderPath() {
-    const files = this.fields.torrent.getFiles();
-    const names = this.fields.indices.map((i) => files[i].name);
-    if (names.length === 0) {
-      return '';
-    }
-    const [first] = names;
-    let end = first.length;
-    for (let i = 1; i < names.length; ++i) {
-      end = Math.min(end, names[i].length);
-      for (let j = 0; j < end; ++j) {
-        if (names[i][j] !== first[j]) {
-          end = j;
-          break;
-        }
-      }
-    }
-    const prefix = first.slice(0, end);
-    const slash = prefix.lastIndexOf('/');
-    return slash === -1 ? '' : prefix.slice(0, slash);
-  }
-
-  async downloadFolderFiles() {
-    const { indices } = this.fields;
-    const files = this.fields.torrent.getFiles();
+  downloadFolderFiles() {
+    // Server zips the indices into a single streaming response,
+    // preserving the deepest shared folder so the unpacked tree
+    // matches what the user sees in the inspector.
     const id = this.fields.torrent.getId();
-    const folder = this.folderPath();
-    for (const idx of indices) {
-      const { name } = files[idx];
-      const rel =
-        folder && name.startsWith(`${folder}/`)
-          ? name.slice(folder.length + 1)
-          : name.split('/').pop();
-      // Flatten subdirs into the filename — browsers ignore '/' in
-      // `download` and there's no portable way to write into subfolders.
-      const downloadName = rel.replaceAll('/', '_');
-      const basename = name.split('/').pop();
-      const a = document.createElement('a');
-      a.href = `../files/${id}/${idx}/${encodeURIComponent(basename)}`;
-      a.download = downloadName;
-      a.rel = 'noopener';
-      a.style.display = 'none';
-      document.body.append(a);
-      a.click();
-      a.remove();
-      // Brief gap so browsers process each download (and only show the
-      // "allow multiple downloads" prompt once).
-      await new Promise((r) => {
-        setTimeout(r, 150);
-      });
-    }
+    const indices = this.fields.indices.join(',');
+    const a = document.createElement('a');
+    a.href = `../files/${id}/zip?indices=${indices}`;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.append(a);
+    a.click();
+    a.remove();
   }
 
   refreshProgressHTML() {

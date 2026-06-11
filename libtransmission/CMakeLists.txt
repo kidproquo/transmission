@@ -194,7 +194,9 @@ target_sources(${TR_NAME}
         web.cc
         web.h
         webseed.cc
-        webseed.h)
+        webseed.h
+        zip-writer.cc
+        zip-writer.h)
 
 configure_file(version.h.in version.h)
 

@@ -65,7 +65,8 @@ target_sources(libtransmission-test
         values-test.cc
         variant-test.cc
         watchdir-test.cc
-        web-utils-test.cc)
+        web-utils-test.cc
+        zip-writer-test.cc)
 
 if(APPLE)
     target_sources(libtransmission-test

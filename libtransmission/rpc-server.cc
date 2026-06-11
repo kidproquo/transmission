@@ -57,6 +57,7 @@
 #include "libtransmission/utils.h"
 #include "libtransmission/variant.h"
 #include "libtransmission/web-utils.h"
+#include "libtransmission/zip-writer.h"
 
 struct evbuffer;
 
@@ -519,6 +520,231 @@ namespace tr::rpc_server
 namespace
 {
 
+[[nodiscard]] std::string_view query_value(std::string_view query, std::string_view key)
+{
+    auto needle = std::string{ key };
+    needle += '=';
+    while (!std::empty(query))
+    {
+        auto const amp = query.find('&');
+        auto const segment = query.substr(0, amp);
+        if (tr_strv_starts_with(segment, needle))
+        {
+            return segment.substr(std::size(needle));
+        }
+        if (amp == std::string_view::npos)
+        {
+            break;
+        }
+        query = query.substr(amp + 1U);
+    }
+    return {};
+}
+
+[[nodiscard]] std::string strip_zip_unfriendly_chars(std::string_view sv)
+{
+    auto out = std::string{};
+    out.reserve(std::size(sv));
+    for (unsigned char const ch : sv)
+    {
+        out += (ch >= 0x20U && ch < 0x7FU && ch != '"' && ch != '\\' && ch != '/') ? static_cast<char>(ch) : '_';
+    }
+    return out;
+}
+
+void handle_files_zip(struct evhttp_request* req, tr_torrent const& tor)
+{
+    auto* const output_headers = evhttp_request_get_output_headers(req);
+
+    // Parse ?indices=0,1,2,...
+    auto const full_uri = std::string_view{ evhttp_request_get_uri(req) };
+    auto const q_pos = full_uri.find('?');
+    if (q_pos == std::string_view::npos)
+    {
+        send_simple_response(req, HTTP_BADREQUEST, "Missing indices query parameter");
+        return;
+    }
+    auto query = full_uri.substr(q_pos + 1U);
+    if (auto const hash_pos = query.find('#'); hash_pos != std::string_view::npos)
+    {
+        query = query.substr(0, hash_pos);
+    }
+    auto indices_str = query_value(query, "indices"sv);
+    if (std::empty(indices_str))
+    {
+        send_simple_response(req, HTTP_BADREQUEST, "Missing or empty 'indices' parameter");
+        return;
+    }
+
+    struct Pending
+    {
+        std::string archive_path;
+        std::string on_disk_path;
+        std::uint64_t size;
+    };
+    auto pending = std::vector<Pending>{};
+    auto subpaths = std::vector<std::string>{};
+    pending.reserve(8U);
+    subpaths.reserve(8U);
+
+    while (!std::empty(indices_str))
+    {
+        auto const comma = indices_str.find(',');
+        auto const token = indices_str.substr(0, comma);
+        auto const idx = tr_num_parse<tr_file_index_t>(token);
+        if (!idx)
+        {
+            send_simple_response(req, HTTP_BADREQUEST, "Invalid file index in 'indices'");
+            return;
+        }
+        if (*idx >= tor.file_count())
+        {
+            send_simple_response(req, HTTP_NOTFOUND, "Unknown file index");
+            return;
+        }
+        auto const view = tr_torrentFile(&tor, *idx);
+        if (view.have < view.length)
+        {
+            send_simple_response(req, 403, "Folder contains incomplete files");
+            return;
+        }
+        auto const found = tor.find_file(*idx);
+        if (!found)
+        {
+            send_simple_response(req, HTTP_NOTFOUND, "File not found on disk");
+            return;
+        }
+        subpaths.emplace_back(found->subpath());
+        pending.push_back(Pending{ {}, found->filename().c_str(), static_cast<std::uint64_t>(view.length) });
+        if (comma == std::string_view::npos)
+        {
+            break;
+        }
+        indices_str = indices_str.substr(comma + 1U);
+    }
+
+    if (std::empty(pending))
+    {
+        send_simple_response(req, HTTP_BADREQUEST, "Empty 'indices'");
+        return;
+    }
+
+    // Compute common prefix across subpaths (up to the last '/'), then derive
+    // a parent prefix to strip so archive paths preserve the deepest shared
+    // folder. e.g. ["show/s1/e1.mkv", "show/s1/e2.mkv"] -> archive paths
+    // "s1/e1.mkv", "s1/e2.mkv".
+    auto common_end = std::size(subpaths[0]);
+    for (auto i = std::size_t{ 1U }; i < std::size(subpaths); ++i)
+    {
+        common_end = std::min(common_end, std::size(subpaths[i]));
+        for (auto j = std::size_t{ 0U }; j < common_end; ++j)
+        {
+            if (subpaths[i][j] != subpaths[0][j])
+            {
+                common_end = j;
+                break;
+            }
+        }
+    }
+    auto const common_prefix = std::string_view{ subpaths[0] }.substr(0, common_end);
+    auto const last_slash = common_prefix.rfind('/');
+    auto folder_path = std::string_view{};
+    auto parent_prefix_len = std::size_t{ 0U };
+    if (last_slash != std::string_view::npos)
+    {
+        folder_path = common_prefix.substr(0, last_slash);
+        auto const parent_slash = folder_path.rfind('/');
+        parent_prefix_len = parent_slash == std::string_view::npos ? 0U : parent_slash + 1U;
+    }
+
+    for (auto i = std::size_t{ 0U }; i < std::size(pending); ++i)
+    {
+        pending[i].archive_path = subpaths[i].substr(parent_prefix_len);
+    }
+
+    auto archive_basename = std::string{};
+    if (!std::empty(folder_path))
+    {
+        archive_basename = strip_zip_unfriendly_chars(folder_path.substr(parent_prefix_len));
+    }
+    if (std::empty(archive_basename))
+    {
+        archive_basename = strip_zip_unfriendly_chars(tor.name());
+    }
+    if (std::empty(archive_basename))
+    {
+        archive_basename = "download";
+    }
+
+    evhttp_add_header(output_headers, "Content-Type", "application/zip");
+    auto const disposition = fmt::format(R"(attachment; filename="{}.zip")", archive_basename);
+    evhttp_add_header(output_headers, "Content-Disposition", disposition.c_str());
+    auto const now = tr_time();
+    add_time_header(output_headers, "Date", now);
+
+    evhttp_send_reply_start(req, HTTP_OK, "OK");
+
+    auto* const out_buf = evbuffer_new();
+    auto constexpr FlushThreshold = std::size_t{ 64U * 1024U };
+    auto writer = tr::zip::StreamingStoreWriter{
+        [&](std::byte const* data, std::size_t len)
+        {
+            evbuffer_add(out_buf, data, len);
+            if (evbuffer_get_length(out_buf) >= FlushThreshold)
+            {
+                evhttp_send_reply_chunk(req, out_buf);
+            }
+        },
+    };
+
+    auto stream_error = false;
+    auto stream_buf = std::array<char, 64U * 1024U>{};
+    for (auto const& entry : pending)
+    {
+#ifdef _WIN32
+        int const fd = ::_open(entry.on_disk_path.c_str(), _O_RDONLY | _O_BINARY);
+#else
+        int const fd = ::open(entry.on_disk_path.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
+        if (fd < 0)
+        {
+            stream_error = true;
+            break;
+        }
+        writer.open_entry(entry.archive_path, entry.size);
+        auto remaining = entry.size;
+        while (remaining > 0U)
+        {
+            auto const want = std::min<std::size_t>(std::size(stream_buf), remaining);
+            auto const got = ::read(fd, std::data(stream_buf), want);
+            if (got <= 0)
+            {
+                stream_error = true;
+                break;
+            }
+            writer.write_data(std::data(stream_buf), static_cast<std::size_t>(got));
+            remaining -= static_cast<std::uint64_t>(got);
+        }
+        ::close(fd);
+        if (stream_error)
+        {
+            break;
+        }
+        writer.close_entry();
+    }
+
+    if (!stream_error)
+    {
+        writer.finalize();
+    }
+    if (evbuffer_get_length(out_buf) > 0U)
+    {
+        evhttp_send_reply_chunk(req, out_buf);
+    }
+    evbuffer_free(out_buf);
+    evhttp_send_reply_end(req);
+}
+
 void handle_files(struct evhttp_request* req, tr_rpc_server* server)
 {
     auto* const output_headers = evhttp_request_get_output_headers(req);
@@ -545,7 +771,7 @@ void handle_files(struct evhttp_request* req, tr_rpc_server* server)
         return;
     }
 
-    // Parse "<torrent-id>/<file-index>[/<ignored-name>]".
+    // Parse "<torrent-id>/<file-index-or-'zip'>[/<ignored-name>]".
     auto rest = path;
     auto const id_str = tr_strv_sep(&rest, '/');
     auto idx_str = rest;
@@ -555,8 +781,7 @@ void handle_files(struct evhttp_request* req, tr_rpc_server* server)
     }
 
     auto const torrent_id = tr_num_parse<int>(id_str);
-    auto const file_index = tr_num_parse<tr_file_index_t>(idx_str);
-    if (!torrent_id || !file_index)
+    if (!torrent_id)
     {
         send_simple_response(req, HTTP_BADREQUEST);
         return;
@@ -566,6 +791,19 @@ void handle_files(struct evhttp_request* req, tr_rpc_server* server)
     if (tor == nullptr)
     {
         send_simple_response(req, HTTP_NOTFOUND, "Unknown torrent id");
+        return;
+    }
+
+    if (idx_str == "zip"sv)
+    {
+        handle_files_zip(req, *tor);
+        return;
+    }
+
+    auto const file_index = tr_num_parse<tr_file_index_t>(idx_str);
+    if (!file_index)
+    {
+        send_simple_response(req, HTTP_BADREQUEST);
         return;
     }
 

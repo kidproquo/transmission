@@ -177,6 +177,31 @@ form `Range: bytes=START-END` (with `END` optional) and the suffix form
 of the file is clamped silently rather than rejected. Multi-range
 requests (e.g. `bytes=0-99,200-299`) are rejected with `416`.
 
+#### 2.3.1 Folder download
+
+To pull every file under a folder in a single request, the same
+endpoint accepts a `zip` action in place of the file index:
+
+```
+GET /transmission/files/<torrent_id>/zip?indices=<i1>,<i2>,...
+```
+
+`<i1>,<i2>,...` is a comma-separated list of file indices into the
+torrent's `files` array — the same indices that are aggregated under a
+folder row in the web inspector. The server checks each index, refuses
+with `403 Forbidden` if any selected file is incomplete, and
+otherwise streams back a `Transfer-Encoding: chunked`,
+`Content-Type: application/zip` archive built with compression method 0
+(STORE). ZIP64 fields are emitted automatically for any entry whose
+size or offset would not fit in 32 bits, so multi-GiB folders are
+handled. Range requests are not supported on the zip endpoint.
+
+Archive entries preserve the deepest folder shared by the selected
+files, so the unpacked tree matches what the user sees in the
+inspector. For example, indices that all sit under `show/season-1/`
+unpack into a top-level `season-1/` directory; the redundant `show/`
+prefix is dropped. The suggested filename is `<folder>.zip`.
+
 ## 3 Torrent requests
 ### 3.1 Torrent action requests
 | Method name          | libtransmission function | Description
